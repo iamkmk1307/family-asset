@@ -1,7 +1,4 @@
 import json
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
-
 import gspread
 import numpy as np
 import pandas as pd
@@ -10,26 +7,46 @@ import yfinance as yf
 from google.oauth2.service_account import Credentials
 
 # =========================================================
-# 기본 설정
+# 1. 기본 설정
 # =========================================================
 st.set_page_config(page_title="가족 자산 대시보드", page_icon="📊", layout="wide")
 
 SHEET_KEY = "12hQFqNwUUqPr1Fhlqp5hT0nwhGKLI3mfGM0qBr0NM_w"
-TRADE_SHEET = "거래내역_최종"
-FLOW_SHEET = "자금흐름_최종"
-MANUAL_SHEET = "수동자산_최종"
-HISTORY_SHEET = "History"
-KST = ZoneInfo("Asia/Seoul")
+ASSET_SHEET = "자산"
+TARGET_SHEET = "타겟주가"
 GOLD_OZ_TO_G = 31.1034768
 
+DEFAULT_TARGETS = [
+    {"종목명": "S&P 500 (지수)", "티커": "^GSPC", "타겟주가": 5500.0, "메모": "ETF 기준이면 VOO/SPY로 수정"},
+    {"종목명": "나스닥 100 (지수)", "티커": "^NDX", "타겟주가": 19000.0, "메모": "ETF 기준이면 QQQ/QQQM으로 수정"},
+    {"종목명": "엔비디아", "티커": "NVDA", "타겟주가": 110.0, "메모": ""},
+    {"종목명": "메타", "티커": "META", "타겟주가": 550.0, "메모": ""},
+    {"종목명": "AMD", "티커": "AMD", "타겟주가": 100.0, "메모": ""},
+    {"종목명": "알파벳(구글)", "티커": "GOOGL", "타겟주가": 160.0, "메모": ""},
+    {"종목명": "마이크로소프트", "티커": "MSFT", "타겟주가": 380.0, "메모": ""},
+    {"종목명": "애플", "티커": "AAPL", "타겟주가": 200.0, "메모": ""},
+    {"종목명": "브로드컴", "티커": "AVGO", "타겟주가": 170.0, "메모": ""},
+    {"종목명": "TSMC", "티커": "TSM", "타겟주가": 170.0, "메모": ""},
+]
+
+
 # =========================================================
-# 공통 함수
+# 2. 공통 함수 & 시세/구글시트 연동
 # =========================================================
 def n(v, default=0.0):
     try:
-        if v is None or v == "":
+        if v is None or str(v).strip() in ("", "-"):
             return default
-        return float(str(v).replace(",", ""))
+        cleaned = (
+            str(v)
+            .replace(",", "")
+            .replace("원", "")
+            .replace("₩", "")
+            .replace("$", "")
+            .replace("%", "")
+            .strip()
+        )
+        return float(cleaned)
     except Exception:
         return default
 
@@ -38,14 +55,36 @@ def won(v):
     return f"{v:,.0f}원"
 
 
+def usd(v):
+    return f"${v:,.2f}"
+
+
 def pct(v):
     return f"{v:+.2f}%"
 
 
 def qty_fmt(v):
-    if abs(v) >= 1000:
-        return f"{v:,.4f}"
-    return f"{v:,.8f}".rstrip("0").rstrip(".")
+    if v == 0:
+        return "-"
+    if abs(v) >= 100:
+        return f"{v:,.2f}".rstrip("0").rstrip(".")
+    return f"{v:,.6f}".rstrip("0").rstrip(".")
+
+
+def normalize_ticker(raw_ticker):
+    """시트의 .KR, BTC, ETH, 금현물 코드 등을 yfinance 표준 티커로 자동 보정"""
+    t = str(raw_ticker or "").strip().upper()
+    if not t or t in ("-", "KRW", "USD", "없음"):
+        return ""
+    if t.endswith(".KR"):
+        return t[:-3] + ".KS"
+    if t in ("BTC", "ETH", "SOL", "XRP", "DOGE"):
+        return f"{t}-USD"
+    if t == "M04020000":
+        return "GC=F"
+    if len(t) == 6 and t.isdigit():
+        return f"{t}.KS"
+    return t
 
 
 @st.cache_resource
@@ -62,19 +101,64 @@ def get_spreadsheet():
 
 
 @st.cache_data(ttl=120)
-def load_sheet_records(sheet_name):
+def load_sheet_safe(sheet_name):
+    """빈 헤더 열(P, Q 등)이 있어도 오류 없이 DataFrame으로 로드"""
     sh = get_spreadsheet()
-    ws = sh.worksheet(sheet_name)
-    rows = ws.get_all_records(default_blank="")
-    return pd.DataFrame(rows)
-
-
-@st.cache_data(ttl=900)
-def current_usdkrw():
     try:
-        t = yf.Ticker("KRW=X")
-        fi = t.fast_info
-        p = getattr(fi, "last_price", None)
+        ws = sh.worksheet(sheet_name)
+    except gspread.WorksheetNotFound:
+        return pd.DataFrame(), False
+
+    values = ws.get_all_values()
+    if not values or len(values) < 2:
+        return pd.DataFrame(), True
+
+    raw_headers = [h.strip() for h in values[0]]
+    valid_indices = []
+    clean_headers = []
+    seen = set()
+    for idx, h in enumerate(raw_headers):
+        if h and h not in seen:
+            valid_indices.append(idx)
+            clean_headers.append(h)
+            seen.add(h)
+
+    rows = []
+    for row in values[1:]:
+        if not any(cell.strip() for cell in row):
+            continue
+        padded = row + [""] * max(0, len(raw_headers) - len(row))
+        rows.append([padded[i] for i in valid_indices])
+
+    return pd.DataFrame(rows, columns=clean_headers), True
+
+
+def save_targets_sheet(sheet_name, df):
+    """구글시트에 '타겟주가' 탭을 자동 생성(없을 시)하고 저장"""
+    sh = get_spreadsheet()
+    try:
+        ws = sh.worksheet(sheet_name)
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(title=sheet_name, rows=100, cols=10)
+
+    clean = df[["종목명", "티커", "타겟주가", "메모"]].copy()
+    clean = clean[clean["티커"].astype(str).str.strip() != ""]
+    clean["타겟주가"] = clean["타겟주가"].apply(lambda x: round(n(x), 4))
+    clean = clean.fillna("")
+    values = [clean.columns.tolist()] + clean.values.tolist()
+
+    ws.clear()
+    try:
+        ws.update(range_name="A1", values=values)
+    except TypeError:
+        ws.update("A1", values)
+    load_sheet_safe.clear()
+
+
+@st.cache_data(ttl=600)
+def get_usdkrw():
+    try:
+        p = getattr(yf.Ticker("KRW=X").fast_info, "last_price", None)
         if p and float(p) > 0:
             return float(p)
     except Exception:
@@ -88,497 +172,492 @@ def current_usdkrw():
     return np.nan
 
 
-@st.cache_data(ttl=900)
-def current_fx(currency):
-    c = str(currency or "KRW").upper().strip()
-    if c == "KRW":
-        return 1.0
-    if c in ("USD", "USDT"):
-        return current_usdkrw()
-    try:
-        h = yf.Ticker(f"{c}KRW=X").history(period="5d", auto_adjust=False)
-        if not h.empty:
-            return float(h["Close"].dropna().iloc[-1])
-    except Exception:
-        pass
-    return np.nan
-
-
-@st.cache_data(ttl=3600)
-def historical_fx(currency, date_value):
-    c = str(currency or "KRW").upper().strip()
-    if c == "KRW":
-        return 1.0
-    ticker = "KRW=X" if c in ("USD", "USDT") else f"{c}KRW=X"
-    try:
-        d = pd.to_datetime(date_value).date()
-        start = d - timedelta(days=4)
-        end = d + timedelta(days=4)
-        h = yf.Ticker(ticker).history(start=str(start), end=str(end), auto_adjust=False)
-        if not h.empty:
-            h = h[h.index.date <= d]
-            if h.empty:
-                h = yf.Ticker(ticker).history(start=str(d), end=str(end), auto_adjust=False)
-            if not h.empty:
-                return float(h["Close"].dropna().iloc[-1])
-    except Exception:
-        pass
-    return current_fx(c)
-
-
-@st.cache_data(ttl=900)
-def quote(ticker):
-    ticker = str(ticker or "").strip()
+@st.cache_data(ttl=600)
+def get_price(ticker):
     if not ticker:
-        return np.nan, "", "NO_TICKER"
+        return np.nan, "NO_TICKER"
     try:
         obj = yf.Ticker(ticker)
         try:
-            fi = obj.fast_info
-            p = getattr(fi, "last_price", None)
-            c = getattr(fi, "currency", None)
+            p = getattr(obj.fast_info, "last_price", None)
             if p and float(p) > 0:
-                return float(p), str(c or ""), "OK"
+                return float(p), "OK"
         except Exception:
             pass
         h = obj.history(period="5d", auto_adjust=False)
         if not h.empty:
-            p = float(h["Close"].dropna().iloc[-1])
-            c = ""
-            try:
-                c = str(obj.info.get("currency", ""))
-            except Exception:
-                pass
-            return p, c, "OK"
+            return float(h["Close"].dropna().iloc[-1]), "OK"
     except Exception as e:
-        return np.nan, "", f"ERROR:{type(e).__name__}"
-    return np.nan, "", "NO_PRICE"
-
-
-def normalize_date_col(df, col):
-    if col in df.columns:
-        df[col] = pd.to_datetime(df[col], errors="coerce")
-    return df
+        return np.nan, f"ERR:{type(e).__name__}"
+    return np.nan, "NO_PRICE"
 
 
 # =========================================================
-# 거래내역 -> 현재 보유분 / 실현손익 계산
+# 3. '자산' 시트 -> 원화자산 / 달러자산 자동 분리 및 계산
 # =========================================================
-def build_positions(trades):
-    if trades.empty:
-        return pd.DataFrame(), 0.0, []
+def build_assets(df, usdkrw):
+    if df.empty:
+        return pd.DataFrame(), pd.DataFrame()
 
-    df = trades.copy()
-    df = normalize_date_col(df, "날짜")
-    for col in ["수량", "체결단가", "실제원화금액(KRW)"]:
-        if col in df.columns:
-            df[col] = df[col].apply(n)
-    df = df.sort_values(["날짜"], kind="stable")
-
-    states = {}
-    realized_total = 0.0
-    realized_rows = []
+    krw_rows = []
+    usd_rows = []
 
     for _, r in df.iterrows():
         owner = str(r.get("소유자", "")).strip()
-        account = str(r.get("계좌", "")).strip()
-        asset = str(r.get("자산", "")).strip()
-        ticker = str(r.get("티커", "")).strip()
-        ccy = str(r.get("통화", "KRW")).strip().upper()
-        typ = str(r.get("구분", "")).strip()
-        q = n(r.get("수량"))
-        p = n(r.get("체결단가"))
-        krw = n(r.get("실제원화금액(KRW)"))
-        datev = r.get("날짜")
-
-        if not owner or not asset or q <= 0:
+        name = str(r.get("종목명", "")).strip()
+        if not name:
             continue
 
-        key = (owner, account, asset, ticker, ccy)
-        s = states.setdefault(key, {
-            "소유자": owner,
-            "계좌": account,
-            "자산": asset,
-            "티커": ticker,
-            "통화": ccy,
-            "보유수량": 0.0,
-            "원통화취득원가": 0.0,
-            "취득원가(KRW)": 0.0,
-            "실현손익(KRW)": 0.0,
-            "마지막반영일": pd.NaT,
-        })
+        account = str(r.get("금융사/계좌", "")).strip()
+        raw_ticker = str(r.get("티커", "")).strip()
+        ticker = normalize_ticker(raw_ticker)
+        etc = str(r.get("기타", "")).strip()
 
-        native_amount = q * p
-        if typ in ("기준잔액", "매수"):
-            if krw <= 0:
-                if ccy == "KRW":
-                    krw = native_amount
+        qty = n(r.get("보유수량"))
+        cost_krw = n(r.get("총 매수금액(원화)"))
+        avg_krw = n(r.get("주당매수단가"))
+        sheet_eval_krw = n(r.get("총 평가금액(원화)"))
+
+        cost_usd = n(r.get("총 매수금액(달러)"))
+        avg_usd = n(r.get("주당매수단가(달러)"))
+        sheet_eval_usd = n(r.get("총 평가금액(달러)"))
+        div_usd = n(r.get("배당수익(USD)"))
+
+        is_usd_asset = ("달러자산" in etc) or (cost_usd > 0)
+
+        # ----- A. 달러자산 -----
+        if is_usd_asset:
+            if qty <= 0 and avg_usd > 0 and cost_usd > 0:
+                qty = cost_usd / avg_usd
+            if cost_usd <= 0 and qty > 0 and avg_usd > 0:
+                cost_usd = qty * avg_usd
+
+            # 평균 매수환율 = 원화매수금액 / 달러매수금액
+            avg_fx = (cost_krw / cost_usd) if (cost_krw > 0 and cost_usd > 0) else usdkrw
+            if cost_krw <= 0 and cost_usd > 0 and np.isfinite(usdkrw):
+                cost_krw = cost_usd * usdkrw
+                avg_fx = usdkrw
+
+            if not ticker:
+                # 온라인전용_수시RP(USD) 등 티커 없는 외화자산
+                if sheet_eval_usd > 0:
+                    eval_usd = sheet_eval_usd
+                    cur_usd = eval_usd / qty if qty > 0 else eval_usd
+                    status = "시트잔액"
                 else:
-                    fx = historical_fx(ccy, datev)
-                    krw = native_amount * fx if np.isfinite(fx) else 0.0
-            s["보유수량"] += q
-            s["원통화취득원가"] += native_amount
-            s["취득원가(KRW)"] += krw
-            s["마지막반영일"] = datev
-
-        elif typ == "매도":
-            if s["보유수량"] <= 0:
-                continue
-            sell_q = min(q, s["보유수량"])
-            cost_native_per = s["원통화취득원가"] / s["보유수량"] if s["보유수량"] else 0
-            cost_krw_per = s["취득원가(KRW)"] / s["보유수량"] if s["보유수량"] else 0
-            sold_native_cost = cost_native_per * sell_q
-            sold_krw_cost = cost_krw_per * sell_q
-
-            if krw <= 0:
-                proceeds_native = sell_q * p
-                if ccy == "KRW":
-                    krw = proceeds_native
+                    eval_usd = cost_usd
+                    cur_usd = avg_usd
+                    status = "현금/RP"
+            else:
+                qp, st_code = get_price(ticker)
+                if np.isfinite(qp) and qty > 0:
+                    cur_usd = qp
+                    eval_usd = qty * cur_usd
+                    status = "OK"
+                elif sheet_eval_usd > 0:
+                    eval_usd = sheet_eval_usd
+                    cur_usd = eval_usd / qty if qty > 0 else avg_usd
+                    status = f"시트값({st_code})"
                 else:
-                    fx = historical_fx(ccy, datev)
-                    krw = proceeds_native * fx if np.isfinite(fx) else 0.0
+                    cur_usd = avg_usd
+                    eval_usd = cost_usd
+                    status = f"원가({st_code})"
 
-            pnl = krw - sold_krw_cost
-            realized_total += pnl
-            s["실현손익(KRW)"] += pnl
-            s["보유수량"] -= sell_q
-            s["원통화취득원가"] -= sold_native_cost
-            s["취득원가(KRW)"] -= sold_krw_cost
-            s["마지막반영일"] = datev
-            realized_rows.append({
-                "날짜": datev,
+            # 달러 기준 손익
+            price_pnl_usd = eval_usd - cost_usd
+            total_pnl_usd = price_pnl_usd + div_usd  # 배당 포함 달러 총손익
+            ret_usd = (total_pnl_usd / cost_usd * 100) if cost_usd > 0 else 0.0
+
+            # 원화 환산 & 주가손익 / 환차손익 분리
+            fx_now = usdkrw if np.isfinite(usdkrw) else avg_fx
+            eval_krw = eval_usd * fx_now
+            price_pnl_krw = price_pnl_usd * avg_fx
+            fx_pnl_krw = eval_usd * (fx_now - avg_fx)
+            div_krw = div_usd * fx_now
+            eval_pnl_krw = eval_krw - cost_krw  # == price_pnl_krw + fx_pnl_krw
+            total_pnl_krw = eval_pnl_krw + div_krw
+            ret_krw = (total_pnl_krw / cost_krw * 100) if cost_krw > 0 else 0.0
+
+            usd_rows.append({
                 "소유자": owner,
                 "계좌": account,
-                "자산": asset,
-                "매도수량": sell_q,
-                "매도대금(KRW)": krw,
-                "매도분취득원가(KRW)": sold_krw_cost,
-                "실현손익(KRW)": pnl,
+                "종목명": name,
+                "티커": ticker or "-",
+                "수량": qty,
+                "매수단가($)": avg_usd,
+                "현재가($)": cur_usd,
+                "달러매수($)": cost_usd,
+                "달러평가($)": eval_usd,
+                "배당수익($)": div_usd,
+                "달러손익($)": price_pnl_usd,
+                "배당포함손익($)": total_pnl_usd,
+                "달러수익률(%)": ret_usd,
+                "매수환율": avg_fx,
+                "원화매수": cost_krw,
+                "원화평가": eval_krw,
+                "주가손익(원)": price_pnl_krw,
+                "환차손익(원)": fx_pnl_krw,
+                "배당환산(원)": div_krw,
+                "원화총손익": total_pnl_krw,
+                "원화수익률(%)": ret_krw,
+                "상태": status,
             })
 
-            if abs(s["보유수량"]) < 1e-10:
-                s["보유수량"] = 0.0
-                s["원통화취득원가"] = 0.0
-                s["취득원가(KRW)"] = 0.0
-
-    out = []
-    for s in states.values():
-        if s["보유수량"] <= 1e-10:
-            continue
-        qty = s["보유수량"]
-        native_cost = s["원통화취득원가"]
-        krw_cost = s["취득원가(KRW)"]
-        avg_price = native_cost / qty if qty else 0.0
-        avg_fx = krw_cost / native_cost if native_cost > 0 and s["통화"] in ("USD", "USDT") else 1.0
-
-        ticker = s["티커"]
-        ccy = s["통화"]
-        status = "OK"
-        current_price = avg_price
-        current_fx_rate = current_fx(ccy)
-
-        if ticker == "GC=F":
-            # 거래내역의 금 수량은 g, 평균매수가는 KRW/g
-            gold_usd_oz, _, qstatus = quote(ticker)
-            if np.isfinite(gold_usd_oz) and np.isfinite(current_usdkrw()):
-                current_price = gold_usd_oz / GOLD_OZ_TO_G * current_usdkrw()  # KRW/g
-                current_fx_rate = 1.0
-                current_value = qty * current_price
-                price_pnl = current_value - krw_cost
-                fx_pnl = 0.0
-            else:
-                current_value = krw_cost
-                price_pnl = 0.0
-                fx_pnl = 0.0
-                status = qstatus
-        elif ticker:
-            qp, quote_ccy, qstatus = quote(ticker)
-            if np.isfinite(qp):
-                current_price = qp
-                if ccy in ("USD", "USDT"):
-                    current_fx_rate = current_fx(ccy)
-                    current_value = qty * current_price * current_fx_rate
-                    price_pnl = (qty * current_price - native_cost) * avg_fx
-                    fx_pnl = qty * current_price * (current_fx_rate - avg_fx)
-                else:
-                    current_fx_rate = 1.0
-                    current_value = qty * current_price
-                    price_pnl = current_value - krw_cost
-                    fx_pnl = 0.0
-            else:
-                current_value = krw_cost
-                price_pnl = 0.0
-                fx_pnl = 0.0
-                status = qstatus
+        # ----- B. 원화자산 (국내주식·ETF·금·현금, 달러연동 포함) -----
         else:
-            # 투자 장부에 티커 없는 자산은 원가 기준 표시
-            if ccy in ("USD", "USDT"):
-                current_value = native_cost * current_fx_rate
-                price_pnl = 0.0
-                fx_pnl = current_value - krw_cost
+            if cost_krw <= 0 and sheet_eval_krw > 0:
+                cost_krw = sheet_eval_krw
+            if qty <= 0 and avg_krw > 0 and cost_krw > 0:
+                qty = cost_krw / avg_krw
+            if cost_krw <= 0 and qty > 0 and avg_krw > 0:
+                cost_krw = qty * avg_krw
+
+            category = etc if etc else "원화자산"
+
+            if not ticker:
+                cur_krw = 0.0
+                eval_krw = cost_krw
+                status = "현금/수동"
+            elif ticker == "GC=F":
+                gold_oz, st_code = get_price(ticker)
+                if np.isfinite(gold_oz) and np.isfinite(usdkrw) and qty > 0:
+                    cur_krw = gold_oz / GOLD_OZ_TO_G * usdkrw
+                    eval_krw = qty * cur_krw
+                    status = "OK(국제금)"
+                elif sheet_eval_krw > 0:
+                    eval_krw = sheet_eval_krw
+                    cur_krw = eval_krw / qty if qty > 0 else avg_krw
+                    status = f"시트값({st_code})"
+                else:
+                    cur_krw = avg_krw
+                    eval_krw = cost_krw
+                    status = f"원가({st_code})"
             else:
-                current_value = krw_cost
-                price_pnl = 0.0
-                fx_pnl = 0.0
-                current_fx_rate = 1.0
+                qp, st_code = get_price(ticker)
+                if np.isfinite(qp) and qty > 0:
+                    cur_krw = qp
+                    eval_krw = qty * cur_krw
+                    status = "OK"
+                elif sheet_eval_krw > 0:
+                    eval_krw = sheet_eval_krw
+                    cur_krw = eval_krw / qty if qty > 0 else avg_krw
+                    status = f"시트값({st_code})"
+                else:
+                    cur_krw = avg_krw
+                    eval_krw = cost_krw
+                    status = f"원가({st_code})"
 
-        total_pnl = current_value - krw_cost
-        ret = total_pnl / krw_cost * 100 if krw_cost else 0.0
-        out.append({
-            **s,
-            "평균매수가": avg_price,
-            "평균취득환율": avg_fx,
-            "현재가": current_price,
-            "현재환율": current_fx_rate,
-            "현재평가액(KRW)": current_value,
-            "가격손익(KRW)": price_pnl,
-            "환차손익(KRW)": fx_pnl,
-            "총미실현손익(KRW)": total_pnl,
-            "수익률(%)": ret,
-            "상태": status,
-        })
+            pnl_krw = eval_krw - cost_krw
+            ret_krw = (pnl_krw / cost_krw * 100) if cost_krw > 0 else 0.0
 
-    return pd.DataFrame(out), realized_total, realized_rows
+            krw_rows.append({
+                "소유자": owner,
+                "구분": category,
+                "계좌": account,
+                "종목명": name,
+                "티커": ticker or "-",
+                "수량": qty,
+                "매수단가": avg_krw,
+                "현재가": cur_krw,
+                "총매수금액": cost_krw,
+                "평가금액": eval_krw,
+                "평가손익": pnl_krw,
+                "수익률(%)": ret_krw,
+                "상태": status,
+            })
 
-
-# =========================================================
-# 수동자산 계산
-# =========================================================
-def build_manual(manual):
-    if manual.empty:
-        return pd.DataFrame()
-    rows = []
-    for _, r in manual.iterrows():
-        owner = str(r.get("소유자", "")).strip()
-        account = str(r.get("금융사/계좌", "")).strip()
-        asset = str(r.get("자산", "")).strip()
-        ccy = str(r.get("통화", "KRW")).strip().upper()
-        bal = n(r.get("현재잔액(원통화)"))
-        cost = n(r.get("취득원가(KRW,선택)"))
-        if not owner or not asset:
-            continue
-        fx = current_fx(ccy)
-        if not np.isfinite(fx):
-            fx = 1.0 if ccy == "KRW" else np.nan
-        value = bal if ccy == "KRW" else bal * fx
-        pnl = value - cost if cost > 0 else 0.0
-        rows.append({
-            "소유자": owner,
-            "금융사/계좌": account,
-            "자산": asset,
-            "통화": ccy,
-            "현재잔액(원통화)": bal,
-            "현재환율": fx,
-            "현재평가액(KRW)": value,
-            "취득원가(KRW)": cost,
-            "평가손익(KRW)": pnl,
-        })
-    return pd.DataFrame(rows)
+    return pd.DataFrame(krw_rows), pd.DataFrame(usd_rows)
 
 
 # =========================================================
-# 데이터 로드
+# 4. 화면 상단 & 필터
 # =========================================================
-st.title("📊 가족 자산 대시보드")
-st.caption("입력은 3개 탭만: 거래내역_최종 · 자금흐름_최종 · 수동자산_최종")
+head_l, head_r = st.columns([5, 1])
+with head_l:
+    st.title("📊 가족 자산 대시보드")
+with head_r:
+    if st.button("🔄 시세 새로고침", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
 
-try:
-    trades = load_sheet_records(TRADE_SHEET)
-    flows = load_sheet_records(FLOW_SHEET)
-    manual = load_sheet_records(MANUAL_SHEET)
-except Exception as e:
-    st.error(f"구글시트 연결 오류: {e}")
+usdkrw = get_usdkrw()
+raw_assets, assets_ok = load_sheet_safe(ASSET_SHEET)
+raw_targets, targets_ok = load_sheet_safe(TARGET_SHEET)
+
+if not assets_ok:
+    st.error(f"구글시트에서 '{ASSET_SHEET}' 탭을 찾지 못했습니다.")
     st.stop()
 
-positions, realized_total, realized_rows = build_positions(trades)
-manual_df = build_manual(manual)
+krw_all, usd_all = build_assets(raw_assets, usdkrw)
 
-# 자금흐름
-if not flows.empty:
-    flows = normalize_date_col(flows.copy(), "날짜")
-    flows["금액(KRW)"] = flows["금액(KRW)"].apply(n)
-else:
-    flows = pd.DataFrame(columns=["날짜", "소유자", "구분", "금액(KRW)"])
-
-start_asset = flows.loc[flows["구분"] == "시작자산", "금액(KRW)"].sum()
-saved = flows.loc[flows["구분"] == "저축", "금액(KRW)"].sum()
-withdrawn = flows.loc[flows["구분"] == "인출", "금액(KRW)"].sum()
-net_external = saved - withdrawn
-
-investment_value = positions["현재평가액(KRW)"].sum() if not positions.empty else 0.0
-investment_cost = positions["취득원가(KRW)"].sum() if not positions.empty else 0.0
-price_pnl = positions["가격손익(KRW)"].sum() if not positions.empty else 0.0
-fx_pnl = positions["환차손익(KRW)"].sum() if not positions.empty else 0.0
-unrealized = positions["총미실현손익(KRW)"].sum() if not positions.empty else 0.0
-manual_value = manual_df["현재평가액(KRW)"].sum() if not manual_df.empty else 0.0
-total_assets = investment_value + manual_value
-performance_since_start = total_assets - (start_asset + net_external)
-
-# =========================================================
-# 상단 핵심 요약 — 메인 화면에는 꼭 필요한 숫자만
-# =========================================================
-summary = st.columns(4)
-summary[0].metric("현재 총자산", won(total_assets))
-summary[1].metric(
-    "10/1 이후 순수익",
-    won(performance_since_start),
-    delta=pct(performance_since_start / (start_asset + net_external) * 100)
-    if (start_asset + net_external) else None,
-    help="현재 총자산 - (10/1 시작자산 + 이후 저축 - 이후 인출)",
+# 소유자 필터
+owners = sorted(
+    set(
+        (krw_all["소유자"].tolist() if not krw_all.empty else [])
+        + (usd_all["소유자"].tolist() if not usd_all.empty else [])
+    )
 )
-summary[2].metric(
-    "현재 보유 미실현손익",
-    won(unrealized),
-    delta=pct(unrealized / investment_cost * 100) if investment_cost else None,
-    help="현재 보유 투자자산의 평가액 - 취득원가",
+owners = [o for o in owners if o]
+owner_pick = st.radio("소유자 보기", ["전체"] + owners, horizontal=True)
+
+krw_df = krw_all if owner_pick == "전체" else krw_all[krw_all["소유자"] == owner_pick]
+usd_df = usd_all if owner_pick == "전체" else usd_all[usd_all["소유자"] == owner_pick]
+
+# 요약 수치 집계
+krw_cost = krw_df["총매수금액"].sum() if not krw_df.empty else 0.0
+krw_eval = krw_df["평가금액"].sum() if not krw_df.empty else 0.0
+krw_pnl = krw_eval - krw_cost
+usd_linked_eval = (
+    krw_df.loc[krw_df["구분"].str.contains("달러연동", na=False), "평가금액"].sum()
+    if not krw_df.empty
+    else 0.0
 )
-summary[3].metric(
-    "현재 보유 환차손익",
-    won(fx_pnl),
-    help="USD/USDT 직접투자 자산에서 환율 변화로 발생한 미실현손익",
+
+usd_cost_usd = usd_df["달러매수($)"].sum() if not usd_df.empty else 0.0
+usd_eval_usd = usd_df["달러평가($)"].sum() if not usd_df.empty else 0.0
+usd_div_usd = usd_df["배당수익($)"].sum() if not usd_df.empty else 0.0
+usd_cost_krw = usd_df["원화매수"].sum() if not usd_df.empty else 0.0
+usd_eval_krw = usd_df["원화평가"].sum() if not usd_df.empty else 0.0
+usd_price_pnl_krw = usd_df["주가손익(원)"].sum() if not usd_df.empty else 0.0
+usd_fx_pnl_krw = usd_df["환차손익(원)"].sum() if not usd_df.empty else 0.0
+usd_div_krw = usd_df["배당환산(원)"].sum() if not usd_df.empty else 0.0
+usd_total_pnl_krw = usd_df["원화총손익"].sum() if not usd_df.empty else 0.0
+
+total_cost = krw_cost + usd_cost_krw
+total_eval = krw_eval + usd_eval_krw
+total_pnl = krw_pnl + usd_total_pnl_krw
+usd_exposure_pct = (
+    (usd_eval_krw + usd_linked_eval) / total_eval * 100 if total_eval > 0 else 0.0
+)
+
+c1, c2, c3, c4 = st.columns(4)
+c1.metric(
+    "총 평가자산",
+    won(total_eval),
+    delta=f"{won(total_pnl)} ({pct(total_pnl / total_cost * 100)})" if total_cost else None,
+    help="원화자산 + 달러자산(원화환산), 손익은 달러 배당수익 포함 기준",
+)
+c2.metric(
+    "🇰🇷 원화자산",
+    won(krw_eval),
+    delta=f"{won(krw_pnl)} ({pct(krw_pnl / krw_cost * 100)})" if krw_cost else None,
+)
+c3.metric(
+    "🇺🇸 달러자산 (원화환산)",
+    won(usd_eval_krw),
+    delta=f"{won(usd_total_pnl_krw)} ({pct(usd_total_pnl_krw / usd_cost_krw * 100)})" if usd_cost_krw else None,
+    help=f"달러 평가액 {usd(usd_eval_usd)} · 배당 {usd(usd_div_usd)}",
+)
+c4.metric(
+    "현재 원/달러 환율",
+    f"{usdkrw:,.2f}원" if np.isfinite(usdkrw) else "조회 실패",
+    delta=f"환차손익 {won(usd_fx_pnl_krw)}" if not usd_df.empty else None,
 )
 
 st.caption(
-    f"10/1 시작자산 {won(start_asset)} · 이후 순저축 {won(net_external)} · "
-    f"현재 보유 가격손익 {won(price_pnl)}"
+    f"총 매수원금 {won(total_cost)} · 달러 노출 비중(달러자산+달러연동) {usd_exposure_pct:.1f}% · "
+    f"달러자산 주가손익 {won(usd_price_pnl_krw)} / 환차손익 {won(usd_fx_pnl_krw)} / 배당 {won(usd_div_krw)}"
 )
-
-with st.expander("계산 기준 보기", expanded=False):
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("10/1 시작자산", won(start_asset))
-    c2.metric("이후 순저축", won(net_external))
-    c3.metric("새 장부 이후 실현손익", won(realized_total))
-    usdkrw_now = current_usdkrw()
-    c4.metric("현재 USD/KRW", f"{usdkrw_now:,.2f}" if np.isfinite(usdkrw_now) else "조회 실패")
 
 st.divider()
 
 # =========================================================
-# 탭 — 핵심 화면만 남김
+# 5. 메인 탭 3개
 # =========================================================
-t1, t2, t3, t4 = st.tabs(["현재 보유자산", "수동자산", "자금흐름", "진단"])
+tab_krw, tab_usd, tab_target = st.tabs(["🇰🇷 원화자산", "🇺🇸 달러자산", "🎯 타겟주가 알림"])
 
-with t1:
-    st.caption("투자자산의 현재 보유현황입니다. 가격손익과 환차손익을 분리해서 봅니다.")
-    if positions.empty:
-        st.info("거래내역_최종에 자산을 입력하세요.")
+# --- 탭 1: 원화자산 ---
+with tab_krw:
+    st.caption("국내 주식·ETF·금현물·원화현금입니다. 국내 상장 미국채 ETF 등은 '구분'에 달러연동으로 표시됩니다.")
+    if krw_df.empty:
+        st.info("표시할 원화자산이 없습니다.")
     else:
-        raw = positions.copy().sort_values(["소유자", "현재평가액(KRW)"], ascending=[True, False])
-        show = raw.copy()
-        show["보유수량"] = show["보유수량"].map(qty_fmt)
-        for c in ["평균매수가", "현재가", "평균취득환율"]:
-            show[c] = show[c].map(lambda x: f"{x:,.4f}" if np.isfinite(x) else "-")
-        for c in ["취득원가(KRW)", "현재평가액(KRW)", "가격손익(KRW)", "환차손익(KRW)", "총미실현손익(KRW)"]:
-            show[c] = show[c].map(lambda x: f"{x:,.0f}")
-        show["수익률(%)"] = show["수익률(%)"].map(lambda x: f"{x:+.2f}%")
-
-        cols = [
-            "소유자", "계좌", "자산", "통화", "보유수량",
-            "평균매수가", "현재가", "평균취득환율",
-            "취득원가(KRW)", "현재평가액(KRW)",
-            "가격손익(KRW)", "환차손익(KRW)",
-            "총미실현손익(KRW)", "수익률(%)",
-        ]
-
-        # 전체 합계 행 — 수량/평균값처럼 합계가 의미 없는 항목은 비움
-        total_row = {c: "" for c in cols}
-        total_row.update({
-            "소유자": "전체",
-            "자산": "합계",
-            "취득원가(KRW)": f"{investment_cost:,.0f}",
-            "현재평가액(KRW)": f"{investment_value:,.0f}",
-            "가격손익(KRW)": f"{price_pnl:,.0f}",
-            "환차손익(KRW)": f"{fx_pnl:,.0f}",
-            "총미실현손익(KRW)": f"{unrealized:,.0f}",
-            "수익률(%)": f"{(unrealized / investment_cost * 100 if investment_cost else 0):+.2f}%",
+        view = krw_df.sort_values(["구분", "평가금액"], ascending=[True, False]).copy()
+        disp = pd.DataFrame({
+            "소유자": view["소유자"],
+            "구분": view["구분"],
+            "계좌": view["계좌"],
+            "종목명": view["종목명"],
+            "티커": view["티커"],
+            "수량": view["수량"].map(qty_fmt),
+            "매수단가": view["매수단가"].map(lambda x: f"{x:,.0f}" if x > 0 else "-"),
+            "현재가": view["현재가"].map(lambda x: f"{x:,.0f}" if x > 0 else "-"),
+            "총매수금액": view["총매수금액"].map(lambda x: f"{x:,.0f}"),
+            "평가금액": view["평가금액"].map(lambda x: f"{x:,.0f}"),
+            "평가손익": view["평가손익"].map(lambda x: f"{x:+,.0f}"),
+            "수익률": view["수익률(%)"].map(pct),
+            "상태": view["상태"],
         })
-        show_with_total = pd.concat([show[cols], pd.DataFrame([total_row])], ignore_index=True)
-
-        # 모든 행이 가급적 한 번에 보이도록 충분한 높이 확보
-        table_height = min(max(120 + len(show_with_total) * 35, 520), 1500)
+        total_row = pd.DataFrame([{
+            "소유자": "합계", "구분": "", "계좌": "", "종목명": f"{len(view)}개 항목",
+            "티커": "", "수량": "", "매수단가": "", "현재가": "",
+            "총매수금액": f"{krw_cost:,.0f}",
+            "평가금액": f"{krw_eval:,.0f}",
+            "평가손익": f"{krw_pnl:+,.0f}",
+            "수익률": pct(krw_pnl / krw_cost * 100) if krw_cost else "-",
+            "상태": "",
+        }])
+        out_krw = pd.concat([disp, total_row], ignore_index=True)
         st.dataframe(
-            show_with_total,
+            out_krw,
             use_container_width=True,
             hide_index=True,
-            height=table_height,
+            height=min(120 + len(out_krw) * 35, 900),
         )
 
-with t2:
-    st.caption("CMA·예수금·청약·전세·RP 등은 거래장부가 아니라 '현재 잔액표'입니다. 잔액이 바뀌면 기존 행의 현재잔액만 수정합니다.")
-    if manual_df.empty:
-        st.info("수동자산_최종이 비어 있습니다.")
+# --- 탭 2: 달러자산 ---
+with tab_usd:
+    if usd_df.empty:
+        st.info("표시할 달러자산이 없습니다.")
     else:
-        raw_m = manual_df.copy().sort_values(["소유자", "현재평가액(KRW)"], ascending=[True, False])
-        m = raw_m.copy()
-        m["현재잔액(원통화)"] = m["현재잔액(원통화)"].map(qty_fmt)
-        for c in ["현재평가액(KRW)", "취득원가(KRW)", "평가손익(KRW)"]:
-            m[c] = m[c].map(lambda x: f"{x:,.0f}" if abs(x) > 1e-12 else "-")
+        u1, u2, u3, u4 = st.columns(4)
+        u1.metric("달러 평가금액", usd(usd_eval_usd), delta=f"배당포함 {usd((usd_eval_usd - usd_cost_usd) + usd_div_usd)}")
+        u2.metric("누적 배당수익", usd(usd_div_usd), delta=won(usd_div_krw))
+        u3.metric("주가 평가손익 (원화)", won(usd_price_pnl_krw))
+        u4.metric("환차손익 (원화)", won(usd_fx_pnl_krw))
 
-        manual_cols = [
-            "소유자", "금융사/계좌", "자산", "통화",
-            "현재잔액(원통화)", "현재평가액(KRW)",
-            "취득원가(KRW)", "평가손익(KRW)",
-        ]
-        manual_cost = raw_m["취득원가(KRW)"].sum()
-        manual_pnl = raw_m["평가손익(KRW)"].sum()
-        manual_total = {c: "" for c in manual_cols}
-        manual_total.update({
-            "소유자": "전체",
-            "자산": "합계",
-            "현재평가액(KRW)": f"{manual_value:,.0f}",
-            "취득원가(KRW)": f"{manual_cost:,.0f}" if manual_cost else "-",
-            "평가손익(KRW)": f"{manual_pnl:,.0f}" if manual_cost else "-",
+        view_mode = st.radio(
+            "표시 범위",
+            ["핵심 요약", "달러 상세", "원화·환차손익 상세", "전체 보기"],
+            horizontal=True,
+        )
+
+        view = usd_df.sort_values("달러평가($)", ascending=False).copy()
+        disp = pd.DataFrame({
+            "소유자": view["소유자"],
+            "종목명": view["종목명"],
+            "티커": view["티커"],
+            "수량": view["수량"].map(qty_fmt),
+            "매수단가($)": view["매수단가($)"].map(lambda x: f"{x:,.2f}"),
+            "현재가($)": view["현재가($)"].map(lambda x: f"{x:,.2f}"),
+            "달러매수($)": view["달러매수($)"].map(lambda x: f"{x:,.2f}"),
+            "달러평가($)": view["달러평가($)"].map(lambda x: f"{x:,.2f}"),
+            "배당($)": view["배당수익($)"].map(lambda x: f"{x:,.2f}" if x > 0 else "-"),
+            "달러손익(배당포함)": view["배당포함손익($)"].map(lambda x: f"{x:+,.2f}"),
+            "달러수익률": view["달러수익률(%)"].map(pct),
+            "매수환율": view["매수환율"].map(lambda x: f"{x:,.1f}"),
+            "원화매수": view["원화매수"].map(lambda x: f"{x:,.0f}"),
+            "원화평가": view["원화평가"].map(lambda x: f"{x:,.0f}"),
+            "주가손익(원)": view["주가손익(원)"].map(lambda x: f"{x:+,.0f}"),
+            "환차손익(원)": view["환차손익(원)"].map(lambda x: f"{x:+,.0f}"),
+            "원화총손익": view["원화총손익"].map(lambda x: f"{x:+,.0f}"),
+            "원화수익률": view["원화수익률(%)"].map(pct),
+            "상태": view["상태"],
         })
-        m_with_total = pd.concat([m[manual_cols], pd.DataFrame([manual_total])], ignore_index=True)
 
-        manual_height = min(max(120 + len(m_with_total) * 35, 480), 1300)
-        st.dataframe(
-            m_with_total,
-            use_container_width=True,
-            hide_index=True,
-            height=manual_height,
-        )
+        total_u = {c: "" for c in disp.columns}
+        total_u.update({
+            "소유자": "합계",
+            "종목명": f"{len(view)}개 항목",
+            "달러매수($)": f"{usd_cost_usd:,.2f}",
+            "달러평가($)": f"{usd_eval_usd:,.2f}",
+            "배당($)": f"{usd_div_usd:,.2f}",
+            "달러손익(배당포함)": f"{(usd_eval_usd - usd_cost_usd + usd_div_usd):+,.2f}",
+            "달러수익률": pct((usd_eval_usd - usd_cost_usd + usd_div_usd) / usd_cost_usd * 100) if usd_cost_usd else "-",
+            "원화매수": f"{usd_cost_krw:,.0f}",
+            "원화평가": f"{usd_eval_krw:,.0f}",
+            "주가손익(원)": f"{usd_price_pnl_krw:+,.0f}",
+            "환차손익(원)": f"{usd_fx_pnl_krw:+,.0f}",
+            "원화총손익": f"{usd_total_pnl_krw:+,.0f}",
+            "원화수익률": pct(usd_total_pnl_krw / usd_cost_krw * 100) if usd_cost_krw else "-",
+        })
+        out_usd = pd.concat([disp, pd.DataFrame([total_u])], ignore_index=True)
 
-with t3:
-    st.caption("월급에서 새로 저축한 돈은 '저축', 실제로 자산 밖으로 뺀 돈만 '인출'로 기록합니다. 매수·매도는 여기 기록하지 않습니다.")
-    if flows.empty:
-        st.info("자금흐름_최종이 비어 있습니다.")
-    else:
-        f = flows.copy()
-        f["날짜"] = f["날짜"].dt.strftime("%Y-%m-%d")
-        f["금액(KRW)"] = f["금액(KRW)"].map(lambda x: f"{x:,.0f}")
-        flow_height = min(max(120 + len(f) * 35, 300), 900)
-        st.dataframe(f, use_container_width=True, hide_index=True, height=flow_height)
-
-    if realized_rows:
-        st.subheader("새 장부 이후 실현손익")
-        rr = pd.DataFrame(realized_rows)
-        rr["날짜"] = pd.to_datetime(rr["날짜"]).dt.strftime("%Y-%m-%d")
-        for c in ["매도대금(KRW)", "매도분취득원가(KRW)", "실현손익(KRW)"]:
-            rr[c] = rr[c].map(lambda x: f"{x:,.0f}")
-        realized_height = min(max(120 + len(rr) * 35, 250), 800)
-        st.dataframe(rr, use_container_width=True, hide_index=True, height=realized_height)
-
-with t4:
-    st.subheader("데이터 진단")
-    st.write("새 구조에서는 현금증감·연결ID·환전 원장·주식모으기 도우미를 사용하지 않습니다.")
-    st.write("- 거래내역_최종: 투자자산 기준잔액 / 매수 / 매도")
-    st.write("- 자금흐름_최종: 시작자산 / 저축 / 인출")
-    st.write("- 수동자산_최종: CMA·예수금·청약·전세·RP 등 현재 잔액")
-    st.info("자동매수 종목을 장기간 미반영하면 현재 총자산과 순수익이 실제와 달라집니다. 필요할 때 누적 추가수량·평균단가·실제 원화투입액을 계산해 매수 1행으로 합산 반영하세요.")
-
-    if not positions.empty:
-        errors = positions[positions["상태"] != "OK"]
-        if not errors.empty:
-            st.warning("시세 조회 실패 종목이 있습니다. 해당 종목은 취득원가 기준으로 임시 표시됩니다.")
-            st.dataframe(errors[["소유자","자산","티커","상태"]], use_container_width=True, hide_index=True)
+        if view_mode == "핵심 요약":
+            cols = ["소유자", "종목명", "현재가($)", "달러평가($)", "달러손익(배당포함)", "달러수익률", "주가손익(원)", "환차손익(원)", "원화총손익", "원화수익률"]
+        elif view_mode == "달러 상세":
+            cols = ["소유자", "종목명", "티커", "수량", "매수단가($)", "현재가($)", "달러매수($)", "달러평가($)", "배당($)", "달러손익(배당포함)", "달러수익률", "상태"]
+        elif view_mode == "원화·환차손익 상세":
+            cols = ["소유자", "종목명", "매수환율", "원화매수", "원화평가", "주가손익(원)", "환차손익(원)", "원화총손익", "원화수익률", "상태"]
         else:
-            st.success("시세 조회 상태 정상")
+            cols = list(disp.columns)
 
-    with st.expander("원본 입력 데이터 보기"):
-        st.write("거래내역_최종")
-        st.dataframe(trades, use_container_width=True, hide_index=True)
-        st.write("자금흐름_최종")
-        st.dataframe(flows, use_container_width=True, hide_index=True)
-        st.write("수동자산_최종")
-        st.dataframe(manual, use_container_width=True, hide_index=True)
+        st.dataframe(
+            out_usd[cols],
+            use_container_width=True,
+            hide_index=True,
+            height=min(120 + len(out_usd) * 35, 900),
+        )
+
+# --- 탭 3: 타겟주가 알림 ---
+with tab_target:
+    st.caption("현재가가 타겟주가 이하로 내려오면 초록색(🟢 매수 도달), +5% 이내면 노란색(🟡 근접)으로 표시됩니다.")
+
+    if targets_ok and not raw_targets.empty and {"종목명", "티커", "타겟주가"}.issubset(raw_targets.columns):
+        base_targets = raw_targets.copy()
+        if "메모" not in base_targets.columns:
+            base_targets["메모"] = ""
+    else:
+        base_targets = pd.DataFrame(DEFAULT_TARGETS)
+        st.info("구글시트에 '타겟주가' 탭이 아직 없어 기본 리스트를 불러왔습니다. 아래에서 타겟주가를 수정하고 저장하면 시트에 탭이 자동 추가됩니다.")
+
+    monitor_rows = []
+    for _, r in base_targets.iterrows():
+        tkr = str(r.get("티커", "")).strip()
+        target_p = n(r.get("타겟주가"))
+        cur_p, st_code = get_price(tkr)
+
+        if np.isfinite(cur_p) and target_p > 0:
+            gap_pct = (cur_p - target_p) / target_p * 100
+            if cur_p <= target_p:
+                signal = "🟢 매수 도달"
+            elif gap_pct <= 5.0:
+                signal = "🟡 근접 (+5% 이내)"
+            else:
+                signal = "⚪ 대기"
+        else:
+            gap_pct = np.nan
+            signal = f"⚠️ {st_code}"
+
+        monitor_rows.append({
+            "신호": signal,
+            "종목명": str(r.get("종목명", "")).strip(),
+            "티커": tkr,
+            "현재가": cur_p,
+            "타겟주가": target_p,
+            "괴리율(%)": gap_pct,
+            "메모": str(r.get("메모", "")).strip(),
+        })
+
+    mon_df = pd.DataFrame(monitor_rows)
+
+    def highlight_signal(row):
+        sig = str(row["신호"])
+        if "매수 도달" in sig:
+            return ["background-color: #d1fae5; color: #065f46; font-weight: 600;"] * len(row)
+        if "근접" in sig:
+            return ["background-color: #fef3c7; color: #92400e;"] * len(row)
+        return [""] * len(row)
+
+    styled = (
+        mon_df.style
+        .apply(highlight_signal, axis=1)
+        .format({
+            "현재가": lambda x: f"{x:,.2f}" if np.isfinite(x) else "-",
+            "타겟주가": lambda x: f"{x:,.2f}" if np.isfinite(x) else "-",
+            "괴리율(%)": lambda x: f"{x:+.2f}%" if np.isfinite(x) else "-",
+        })
+    )
+    st.dataframe(
+        styled,
+        use_container_width=True,
+        hide_index=True,
+        height=min(120 + len(mon_df) * 35, 800),
+    )
+
+    with st.expander("✏️ 타겟주가 수정 / 종목 추가 (구글시트 자동 저장)", expanded=not targets_ok):
+        edit_df = base_targets[["종목명", "티커", "타겟주가", "메모"]].copy()
+        edit_df["타겟주가"] = edit_df["타겟주가"].apply(n)
+        edited = st.data_editor(
+            edit_df,
+            num_rows="dynamic",
+            use_container_width=True,
+            hide_index=True,
+        )
+        if st.button("💾 구글시트에 '타겟주가' 저장", type="primary"):
+            try:
+                save_targets_sheet(TARGET_SHEET, edited)
+                st.success("구글시트 '타겟주가' 탭에 저장했습니다.")
+                st.rerun()
+            except Exception as e:
+                st.error(f"저장 실패: {e}")
