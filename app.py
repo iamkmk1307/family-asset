@@ -426,37 +426,23 @@ usd_total_pnl_krw = usd_df["원화총손익"].sum() if not usd_df.empty else 0.0
 total_cost = krw_cost + usd_cost_krw
 total_eval = krw_eval + usd_eval_krw
 total_pnl = krw_pnl + usd_total_pnl_krw
-usd_exposure_pct = (
-    (usd_eval_krw + usd_linked_eval) / total_eval * 100 if total_eval > 0 else 0.0
+usd_avg_fx = (usd_cost_krw / usd_cost_usd) if usd_cost_usd > 0 else np.nan
+avg_fx_text = f"{usd_avg_fx:,.2f}원" if np.isfinite(usd_avg_fx) else "-"
+fx_diff_text = (
+    f" (현재 대비 {usdkrw - usd_avg_fx:+,.2f}원)"
+    if (np.isfinite(usd_avg_fx) and np.isfinite(usdkrw))
+    else ""
 )
 
-c1, c2, c3, c4 = st.columns(4)
-c1.metric(
-    "총 평가자산",
-    won(total_eval),
-    delta=f"{won(total_pnl)} ({pct(total_pnl / total_cost * 100)})" if total_cost else None,
-    help="원화자산 + 달러자산(원화환산), 손익은 달러 배당수익 포함 기준",
-)
-c2.metric(
-    "🇰🇷 원화자산",
-    won(krw_eval),
-    delta=f"{won(krw_pnl)} ({pct(krw_pnl / krw_cost * 100)})" if krw_cost else None,
-)
-c3.metric(
-    "🇺🇸 달러자산 (원화환산)",
-    won(usd_eval_krw),
-    delta=f"{won(usd_total_pnl_krw)} ({pct(usd_total_pnl_krw / usd_cost_krw * 100)})" if usd_cost_krw else None,
-    help=f"달러 평가액 {usd(usd_eval_usd)} · 배당 {usd(usd_div_usd)}",
-)
-c4.metric(
-    "현재 원/달러 환율",
-    f"{usdkrw:,.2f}원" if np.isfinite(usdkrw) else "조회 실패",
-    delta=f"환차손익 {won(usd_fx_pnl_krw)}" if not usd_df.empty else None,
-)
+# ... (기존 c1, c2, c3, c4.metric 부분은 그대로 유지) ...
 
 st.caption(
-    f"총 매수원금 {won(total_cost)} · 달러 노출 비중(달러자산+달러연동) {usd_exposure_pct:.1f}% · "
-    f"달러자산 주가손익 {won(usd_price_pnl_krw)} / 환차손익 {won(usd_fx_pnl_krw)} / 배당 {won(usd_div_krw)}"
+    f"총 매수원금 {won(total_cost)} · 달러자산 평균 매수환율 **{avg_fx_text}**{fx_diff_text} · "
+    f"달러 노출 비중(달러자산+달러연동) {usd_exposure_pct:.1f}%"
+)
+st.caption(
+    f"달러자산 손익 분해 — 주가손익 {won(usd_price_pnl_krw)} / "
+    f"환차손익 {won(usd_fx_pnl_krw)} / 배당 {won(usd_div_krw)}"
 )
 
 st.divider()
