@@ -43,6 +43,11 @@ def n(v, default=0.0):
             .replace("원", "")
             .replace("₩", "")
             .replace("$", "")
+            .replace("USD", "")
+            .replace("usd", "")
+            .replace("KRW", "")
+            .replace("krw", "")
+            .replace("달러", "")
             .replace("%", "")
             .strip()
         )
@@ -87,6 +92,39 @@ def normalize_ticker(raw_ticker):
     return t
 
 
+def detect_dividend_cols(columns):
+    """시트 헤더에서 원화 배당 열과 달러 배당 열을 유연하게 자동 탐색"""
+    def key_norm(name):
+        base = str(name).split("__")[0]
+        return "".join(base.split()).lower()
+
+    div_cols = [c for c in columns if ("배당" in key_norm(c) or "분배" in key_norm(c))]
+    krw_col = None
+    usd_col = None
+    generic_cols = []
+
+    for c in div_cols:
+        k = key_norm(c)
+        if any(tok in k for tok in ("usd", "달러", "$")):
+            if usd_col is None:
+                usd_col = c
+        elif any(tok in k for tok in ("원화", "krw", "(원)", "원)")):
+            if krw_col is None:
+                krw_col = c
+        else:
+            generic_cols.append(c)
+
+    if krw_col is None and len(generic_cols) >= 1:
+        krw_col = generic_cols[0]
+    if usd_col is None:
+        if len(generic_cols) >= 2:
+            usd_col = generic_cols[1]
+        elif len(generic_cols) == 1:
+            usd_col = generic_cols[0]
+
+    return krw_col, usd_col
+
+
 @st.cache_resource
 def get_spreadsheet():
     raw = st.secrets["GCP_JSON"]
@@ -102,7 +140,7 @@ def get_spreadsheet():
 
 @st.cache_data(ttl=120)
 def load_sheet_safe(sheet_name):
-    """빈 헤더 열(P, Q 등)이 있어도 오류 없이 DataFrame으로 로드"""
+    """빈 헤더 열과 중복 헤더 열(예: 원화/달러 둘 다 '배당수익')을 안전하게 로드"""
     sh = get_spreadsheet()
     try:
         ws = sh.worksheet(sheet_name)
@@ -113,15 +151,18 @@ def load_sheet_safe(sheet_name):
     if not values or len(values) < 2:
         return pd.DataFrame(), True
 
-    raw_headers = [h.strip() for h in values[0]]
+    raw_headers = [" ".join(h.split()) for h in values[0]]
     valid_indices = []
     clean_headers = []
-    seen = set()
+    counts = {}
+
     for idx, h in enumerate(raw_headers):
-        if h and h not in seen:
-            valid_indices.append(idx)
-            clean_headers.append(h)
-            seen.add(h)
+        if not h:
+            continue
+        counts[h] = counts.get(h, 0) + 1
+        col_name = h if counts[h] == 1 else f"{h}__{counts[h]}"
+        valid_indices.append(idx)
+        clean_headers.append(col_name)
 
     rows = []
     for row in values[1:]:
@@ -197,7 +238,14 @@ def get_price(ticker):
 # =========================================================
 def build_assets(df, usdkrw):
     if df.empty:
-        return pd.DataFrame(), pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame(), {"krw_div_col": None, "usd_div_col": None, "headers": []}
+
+    krw_div_col, usd_div_col = detect_dividend_cols(df.columns)
+    col_info = {
+        "krw_div_col": krw_div_col,
+        "usd_div_col": usd_div_col,
+        "headers": list(df.columns),
+    }
 
     krw_rows = []
     usd_rows = []
@@ -221,12 +269,13 @@ def build_assets(df, usdkrw):
         cost_usd = n(r.get("총 매수금액(달러)"))
         avg_usd = n(r.get("주당매수단가(달러)"))
         sheet_eval_usd = n(r.get("총 평가금액(달러)"))
-        div_usd = n(r.get("배당수익(USD)"))
 
         is_usd_asset = ("달러자산" in etc) or (cost_usd > 0)
 
         # ----- A. 달러자산 -----
         if is_usd_asset:
+            div_usd = n(r.get(usd_div_col)) if usd_div_col else 0.0
+
             if qty <= 0 and avg_usd > 0 and cost_usd > 0:
                 qty = cost_usd / avg_usd
             if cost_usd <= 0 and qty > 0 and avg_usd > 0:
@@ -305,6 +354,8 @@ def build_assets(df, usdkrw):
 
         # ----- B. 원화자산 (국내주식·ETF·금·현금, 달러연동 포함) -----
         else:
+            div_krw = n(r.get(krw_div_col)) if krw_div_col else 0.0
+
             if cost_krw <= 0 and sheet_eval_krw > 0:
                 cost_krw = sheet_eval_krw
             if qty <= 0 and avg_krw > 0 and cost_krw > 0:
@@ -347,8 +398,9 @@ def build_assets(df, usdkrw):
                     eval_krw = cost_krw
                     status = f"원가({st_code})"
 
-            pnl_krw = eval_krw - cost_krw
-            ret_krw = (pnl_krw / cost_krw * 100) if cost_krw > 0 else 0.0
+            price_pnl_krw = eval_krw - cost_krw
+            total_pnl_krw = price_pnl_krw + div_krw
+            ret_krw = (total_pnl_krw / cost_krw * 100) if cost_krw > 0 else 0.0
 
             krw_rows.append({
                 "소유자": owner,
@@ -361,12 +413,14 @@ def build_assets(df, usdkrw):
                 "현재가": cur_krw,
                 "총매수금액": cost_krw,
                 "평가금액": eval_krw,
-                "평가손익": pnl_krw,
+                "배당수익": div_krw,
+                "평가손익": price_pnl_krw,
+                "배당포함손익": total_pnl_krw,
                 "수익률(%)": ret_krw,
                 "상태": status,
             })
 
-    return pd.DataFrame(krw_rows), pd.DataFrame(usd_rows)
+    return pd.DataFrame(krw_rows), pd.DataFrame(usd_rows), col_info
 
 
 # =========================================================
@@ -388,7 +442,7 @@ if not assets_ok:
     st.error(f"구글시트에서 '{ASSET_SHEET}' 탭을 찾지 못했습니다.")
     st.stop()
 
-krw_all, usd_all = build_assets(raw_assets, usdkrw)
+krw_all, usd_all, col_info = build_assets(raw_assets, usdkrw)
 
 # 소유자 필터
 owners = sorted(
@@ -406,7 +460,9 @@ usd_df = usd_all if (owner_pick == "전체" or usd_all.empty) else usd_all[usd_a
 # 요약 수치 집계
 krw_cost = krw_df["총매수금액"].sum() if not krw_df.empty else 0.0
 krw_eval = krw_df["평가금액"].sum() if not krw_df.empty else 0.0
-krw_pnl = krw_eval - krw_cost
+krw_div = krw_df["배당수익"].sum() if not krw_df.empty else 0.0
+krw_price_pnl = krw_eval - krw_cost
+krw_total_pnl = krw_price_pnl + krw_div
 usd_linked_eval = (
     krw_df.loc[krw_df["구분"].str.contains("달러연동", na=False), "평가금액"].sum()
     if not krw_df.empty
@@ -425,7 +481,7 @@ usd_total_pnl_krw = usd_df["원화총손익"].sum() if not usd_df.empty else 0.0
 
 total_cost = krw_cost + usd_cost_krw
 total_eval = krw_eval + usd_eval_krw
-total_pnl = krw_pnl + usd_total_pnl_krw
+total_pnl = krw_total_pnl + usd_total_pnl_krw
 usd_exposure_pct = (
     (usd_eval_krw + usd_linked_eval) / total_eval * 100 if total_eval > 0 else 0.0
 )
@@ -442,12 +498,13 @@ c1.metric(
     "총 평가자산",
     won(total_eval),
     delta=f"{won(total_pnl)} ({pct(total_pnl / total_cost * 100)})" if total_cost else None,
-    help="원화자산 + 달러자산(원화환산), 손익은 달러 배당수익 포함 기준",
+    help="원화자산 + 달러자산(원화환산), 손익은 원화·달러 배당수익 포함 기준",
 )
 c2.metric(
     "🇰🇷 원화자산",
     won(krw_eval),
-    delta=f"{won(krw_pnl)} ({pct(krw_pnl / krw_cost * 100)})" if krw_cost else None,
+    delta=f"{won(krw_total_pnl)} ({pct(krw_total_pnl / krw_cost * 100)})" if krw_cost else None,
+    help=f"평가손익 {won(krw_price_pnl)} · 배당 {won(krw_div)}",
 )
 c3.metric(
     "🇺🇸 달러자산 (원화환산)",
@@ -466,8 +523,8 @@ st.caption(
     f"달러 노출 비중(달러자산+달러연동) {usd_exposure_pct:.1f}%"
 )
 st.caption(
-    f"달러자산 손익 분해 — 주가손익 {won(usd_price_pnl_krw)} / "
-    f"환차손익 {won(usd_fx_pnl_krw)} / 배당 {won(usd_div_krw)}"
+    f"원화자산 손익 분해 — 평가손익 {won(krw_price_pnl)} / 배당 {won(krw_div)}  |  "
+    f"달러자산 손익 분해 — 주가손익 {won(usd_price_pnl_krw)} / 환차손익 {won(usd_fx_pnl_krw)} / 배당 {won(usd_div_krw)}"
 )
 
 st.divider()
@@ -483,6 +540,11 @@ with tab_krw:
     if krw_df.empty:
         st.info("표시할 원화자산이 없습니다.")
     else:
+        k1, k2, k3 = st.columns(3)
+        k1.metric("원화 평가금액", won(krw_eval), delta=f"배당포함 {won(krw_total_pnl)}")
+        k2.metric("평가손익 (주가)", won(krw_price_pnl))
+        k3.metric("원화 누적 배당수익", won(krw_div))
+
         view = krw_df.sort_values(["구분", "평가금액"], ascending=[True, False]).copy()
         disp = pd.DataFrame({
             "소유자": view["소유자"],
@@ -495,7 +557,8 @@ with tab_krw:
             "현재가": view["현재가"].map(lambda x: f"{x:,.0f}" if x > 0 else "-"),
             "총매수금액": view["총매수금액"].map(lambda x: f"{x:,.0f}"),
             "평가금액": view["평가금액"].map(lambda x: f"{x:,.0f}"),
-            "평가손익": view["평가손익"].map(lambda x: f"{x:+,.0f}"),
+            "배당수익": view["배당수익"].map(lambda x: f"{x:,.0f}" if x > 0 else "-"),
+            "평가손익(배당포함)": view["배당포함손익"].map(lambda x: f"{x:+,.0f}"),
             "수익률": view["수익률(%)"].map(pct),
             "상태": view["상태"],
         })
@@ -504,8 +567,9 @@ with tab_krw:
             "티커": "", "수량": "", "매수단가": "", "현재가": "",
             "총매수금액": f"{krw_cost:,.0f}",
             "평가금액": f"{krw_eval:,.0f}",
-            "평가손익": f"{krw_pnl:+,.0f}",
-            "수익률": pct(krw_pnl / krw_cost * 100) if krw_cost else "-",
+            "배당수익": f"{krw_div:,.0f}",
+            "평가손익(배당포함)": f"{krw_total_pnl:+,.0f}",
+            "수익률": pct(krw_total_pnl / krw_cost * 100) if krw_cost else "-",
             "상태": "",
         }])
         out_krw = pd.concat([disp, total_row], ignore_index=True)
@@ -673,3 +737,8 @@ with tab_target:
                 st.rerun()
             except Exception as e:
                 st.error(f"저장 실패: {e}")
+
+with st.expander("🔍 시트 열 인식 상태 확인 (배당이 0원으로 나올 때)", expanded=False):
+    st.write(f"- 원화 배당으로 인식된 열: `{col_info['krw_div_col']}`")
+    st.write(f"- 달러 배당으로 인식된 열: `{col_info['usd_div_col']}`")
+    st.write("- `자산` 탭 전체 인식 열 목록:", col_info["headers"])
